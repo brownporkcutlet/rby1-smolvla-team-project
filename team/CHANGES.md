@@ -59,3 +59,4 @@
 
 - `team/scripts/` 의 스크립트는 우리가 실제로 돌린 기록이며 `~/vla_lab_runs`, `~/datasets/vla_lab*` 폴더 구조를 가정한다. 재현용 명령은 `team/README.md` 에 따로 적었다.
 - `team/model/pretrained_model/model.safetensors` 는 Git LFS 로 저장했다.
+- 저장소 첫 화면 `README.md` 맨 위에 팀 프로젝트 안내 문단(team/README.md, team/eval_command.txt 로 가는 링크)을 더했다. 수업 README 본문은 그대로다.

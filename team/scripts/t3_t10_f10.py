@@ -1,4 +1,4 @@
-"""T3 / T10 failures of the final candidate F10 (records only, no simulator): grasp error at the close, transport losses, and the
+"""T3 / T10 failures of F10 (records only, no simulator): grasp error at the close, transport losses, and the
 demonstrations' own values for the same quantities. Coordinator's request of 2026-12-12 04:25 (plan 52-13).
   conda activate lerobot-arena && python t3_t10_f10.py > ../logs/t3_t10_f10.tables.md
 Definitions are the ones of diagnose_grasp.analyse (hand minus object at the close, against the demonstrated grasp point) and of

@@ -1,3 +1,10 @@
+> **팀 프로젝트 "RB-Y1 SmolVLA 성공률 향상 연구" 제출 저장소입니다.** 수업 저장소 [cailab-hy/lightwheel_rby1_transfer](https://github.com/cailab-hy/lightwheel_rby1_transfer) 에 팀의 변경분을 더했습니다.
+>
+> - 팀 프로젝트 안내 (재현 순서: 데이터 → 학습 → 평가, 결과): [team/README.md](team/README.md)
+> - 평가 명령: [team/eval_command.txt](team/eval_command.txt) · 최종 모델: `team/model/pretrained_model/` (Git LFS)
+>
+> 아래는 수업 저장소의 원래 README 입니다.
+
 # Lightwheel RB-Y1 Transfer
 
 Lightwheel의 **Lightwheel-Tasks-X7S에서 선정한 LIBERO task 10개를 RB-Y1 로봇용 Isaac Sim 환경으로 구성**한 프로젝트입니다. T1\~T10 장면 실행, 양팔 키보드 조작, 원본 기준의 자동 성공 판정, LeRobot 형식의 시연 데이터 수집을 지원합니다.

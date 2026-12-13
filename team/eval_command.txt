@@ -11,10 +11,18 @@
 #      cd rby1-smolvla-team-project && git lfs pull
 #    The model folder is  team/model/pretrained_model  (checksums: team/model/SHA256SUMS.txt).
 #
-# 2) evaluate on the public seeds (50 per task, T1..T10) from the repository root. The evaluation code of this repository is the
-#    course code unchanged, so the same command also works from the course checkout with the model folder's absolute path.
+# 2) evaluate on the public seeds (50 per task, T1..T10). Run from the root of this repository (lerobot-arena environment):
 
 ./vla_lab/eval_smolvla.sh --policy-path "$(pwd)/team/model/pretrained_model" --output <EVAL_DIR> --n-action-steps 50
+
+#    Like the course repository, this repository looks for IsaacLab_RS and rby1-sim-isaac in its own parent folder.
+#    If they are somewhere else, say where before running the command (the override described in README.md):
+#      export RBY1_REPOS_ROOT=/path/to/the/folder/that/contains/IsaacLab_RS
+#
+#    Alternative: from an existing course checkout (lightwheel_rby1_transfer). The evaluation code of this repository is the
+#    course code unchanged, so only the model folder is needed; give its absolute path:
+#      cd /path/to/lightwheel_rby1_transfer
+#      ./vla_lab/eval_smolvla.sh --policy-path /path/to/rby1-smolvla-team-project/team/model/pretrained_model --output <EVAL_DIR> --n-action-steps 50
 
 # The same command for a single task:   ... --tasks "T4"
 # Output: <EVAL_DIR>/<task>/summary.json, episodes.json, one success and one failure video per task, and the table
