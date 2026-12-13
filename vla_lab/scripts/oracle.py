@@ -59,11 +59,13 @@ class Oracle:
         self.done = False
         self.notes = {}
         self.log = []  # (stage, final position error m, rotation error rad) of each move
+        self.t = -1  # index of the control step being planned (= frame index of the recorded demonstration)
 
     # -------------------------------------------------------------- per-step interface
     def step(self):
         """Advance one control step; returns {side: (p, R) or None}."""
         before = {s: (self.desired[s][0].copy(), self.desired[s][1].copy()) for s in self.desired}
+        self.t += 1
         if not self.done:
             try:
                 next(self.plan)
@@ -166,6 +168,29 @@ class Oracle:
         pm, Rm = self.tcp(side)
         self.log.append((self.stage, round(float(np.linalg.norm(pm - p)), 4), round(float(np.linalg.norm(pin.log3(Rm.T @ R))), 3), []))
 
+    def joint_move(self, side, q1, speed=0.6, stage="joint_move", settle=0.5):
+        """Team experiment (branch team-exp): straight line in joint space to the arm posture `q1`
+        (7 joint targets), like joint_home but to a given posture. The Cartesian goal that follows
+        starts from the TCP pose of `q1`."""
+        self.stage = stage
+        self.last_side = side
+        self.active[side] = True
+        ids = self.env.arms[side]
+        q0, q1 = self.env.target[ids].copy(), np.asarray(q1, dtype=float)
+        n = max(1, int(math.ceil(np.abs(q1 - q0).max() / speed * FPS)))
+        for k in range(1, n + 1):
+            self.joint_goal[side] = q0 + smooth(k / n) * (q1 - q0)
+            self.desired[side] = self.pose_at(side, self.joint_goal[side])
+            yield
+        for _ in range(int(settle * FPS)):
+            yield
+        self.joint_goal[side] = None
+        p, R = self.pose_at(side, q1)
+        self.desired[side] = (p, R)
+        pm, Rm = self.tcp(side)
+        joints = [round(float(v), 3) for k in self.env.success.arts for v in self.env.fixture_joints(k).values() if abs(v) > 1e-3]
+        self.log.append((self.stage, round(float(np.linalg.norm(pm - p)), 4), round(float(np.linalg.norm(pin.log3(Rm.T @ R))), 3), joints))
+
     def pose_at(self, side, arm_q):
         """TCP pose with the arm at `arm_q` (other joints at the current target), computed on a
         separate pinocchio Data so the Jacobians env.action() uses this step stay intact."""
@@ -192,6 +217,39 @@ def ready_R(o, side):
     return o.env.home_pose[side][1]
 
 
+# Team experiment H7 (branch team-exp; default: no task listed = the TA oracle, unchanged behaviour): "recovery"
+# demonstrations for the tasks in ORACLE_RECOVER_TASKS (comma separated, e.g. "T3"). The hand first goes to a stand-by
+# point that is off horizontally from the real one above the grasp (offset drawn from the episode seed, uniform over
+# the ring ORACLE_RECOVER_RMIN..RMAX m, any direction; height and hand orientation unchanged), waits there until the
+# frame index has passed the next multiple of ORACLE_RECOVER_PERIOD (the evaluation's inference steps with
+# n_action_steps 50) by ORACLE_RECOVER_AFTER frames, then moves horizontally to the real stand-by point and continues
+# as before. So the observation of that inference step shows a hand that is off, and the action that follows corrects it.
+RECOVER_TASKS = {t for t in os.environ.get("ORACLE_RECOVER_TASKS", "").split(",") if t}
+RECOVER_RMIN = float(os.environ.get("ORACLE_RECOVER_RMIN", 0.015))
+RECOVER_RMAX = float(os.environ.get("ORACLE_RECOVER_RMAX", 0.04))
+RECOVER_PERIOD = int(os.environ.get("ORACLE_RECOVER_PERIOD", 50))
+RECOVER_AFTER = int(os.environ.get("ORACLE_RECOVER_AFTER", 4))
+
+
+def standby(o, side, p, R, stage):
+    """Move to the stand-by point `p` above a grasp; with the recovery switch, by way of an offset point (see above)."""
+    if o.task not in RECOVER_TASKS:
+        yield from o.move(side, p, R, stage=stage)
+        return
+    done = o.notes.setdefault("recover", [])
+    rng = np.random.default_rng([int(o.env.seed), 7001, len(done)])  # own stream: not the layout's default_rng(seed)
+    r, th = math.sqrt(rng.uniform(RECOVER_RMIN ** 2, RECOVER_RMAX ** 2)), rng.uniform(0.0, 2 * math.pi)
+    off = np.array([r * math.cos(th), r * math.sin(th), 0.0])
+    yield from o.move(side, p + off, R, stage=stage)
+    arrived = o.t
+    # first frame index of the form (multiple of PERIOD) + AFTER that is later than the arrival: 54 for any arrival up to frame 53
+    until = RECOVER_PERIOD * max(1, math.ceil((arrived - RECOVER_AFTER + 1) / RECOVER_PERIOD)) + RECOVER_AFTER
+    while o.t < until:  # frames arrived .. until-1 hold the offset point; the correction starts at frame `until`
+        yield
+    done.append({"offset": [round(float(v), 4) for v in off[:2]], "arrived": arrived, "correct_from": until})
+    yield from o.move(side, p, R, stage=stage)
+
+
 def pinch_rim_plan(o, side, obj, rest, rim=0.085, depth=0.02, lift=0.12, clearance=0.10,
                    place_dz=0.01, R=None, stage_prefix="", release_back=0.0):
     """Pinch the rim nearest the robot (fingers across the rim wall), lift, carry so the object
@@ -199,7 +257,7 @@ def pinch_rim_plan(o, side, obj, rest, rim=0.085, depth=0.02, lift=0.12, clearan
     R = ready_R(o, side) if R is None else R
     c = o.env.object_center(obj)
     g = np.array([c[0] - rim, c[1], c[3] - depth])
-    yield from o.move(side, g + clearance * UP, R, stage=stage_prefix + "approach")
+    yield from standby(o, side, g + clearance * UP, R, stage_prefix + "approach")
     yield from o.move(side, g, R, speed=0.06, tol=0.005, settle=1.5, stage=stage_prefix + "pregrasp")
     yield from o.grip(side, True, 1.2, stage=stage_prefix + "grasp")
     yield from o.move(side, g + lift * UP, R, speed=0.08, stage=stage_prefix + "lift")
@@ -255,26 +313,53 @@ def vertical(o, side, close):
     return nearest_yaw(o, side, [frame(-UP, close), frame(-UP, -close)])
 
 
+# Experiment switch H14 (default "" = the TA oracle): frame index at which each top-down grasp (grasp_top) starts its descent,
+# a comma list with one entry per grasp in order (T3: "48"; T10: "48,398"). The hand waits at the stand-by point above the object
+# until that frame. The close command then comes about 27 frames later, in the middle of a 50-frame action chunk of the policy,
+# instead of 1-5 frames before a re-planning boundary (frame 50) as in the TA demonstrations of T3 and T10.
+GRASP_TOP_DESCEND_AT = [int(x) for x in os.environ.get("ORACLE_GRASP_TOP_DESCEND_AT", "").split(",") if x.strip()]
+# Experiment switch H15 (default 0.03 m = the TA oracle): how far below the bottle's top the TCP is when T3 pinches the ketchup.
+T3_GRASP_DEPTH = float(os.environ.get("ORACLE_T3_GRASP_DEPTH", 0.03))
+
+
 def grasp_top(o, side, obj, R, depth=0.025, clearance=0.10, lift_to=None, stage_prefix=""):
     """Top-down pinch of an upright object (cans, bottle): TCP `depth` below its top, lift."""
     c = o.env.object_center(obj)
     g = np.array([c[0], c[1], c[3] - depth])
-    yield from o.move(side, g + clearance * UP, R, stage=stage_prefix + "approach")
+    yield from standby(o, side, g + clearance * UP, R, stage_prefix + "approach")
+    if GRASP_TOP_DESCEND_AT:  # H14: hold the stand-by point until the given frame (frames < value hold, the descent starts at it)
+        k = o.notes.get("grasp_top_calls", 0)
+        o.notes["grasp_top_calls"] = k + 1
+        while k < len(GRASP_TOP_DESCEND_AT) and o.t < GRASP_TOP_DESCEND_AT[k]:
+            yield
     yield from o.move(side, g, R, speed=0.06, tol=0.005, settle=1.5, stage=stage_prefix + "pregrasp")
     yield from o.grip(side, True, 1.2, stage=stage_prefix + "grasp")
     top = g[2] + clearance if lift_to is None else lift_to
     yield from o.move(side, np.array([g[0], g[1], top]), R, speed=0.08, stage=stage_prefix + "lift")
 
 
+# Experiment switch H8 (default 0 = the TA oracle): shift of the T1 place target from the plate centre, robot frame, m.
+# The TA demonstrations leave the bowl about 3.5 cm short of the plate centre (toward the robot).
+T1_PLACE_DX = float(os.environ.get("ORACLE_T1_PLACE_DX", 0.0))
+T1_PLACE_DY = float(os.environ.get("ORACLE_T1_PLACE_DY", 0.0))
+
+
 def plan_T1(o):
     plate = o.env.object_center("plate")
     bowl = o.env.object_center("bowl")
     # resting bowl centre on the plate: plate top + the bowl's centre height above its support
-    rest = np.array([plate[0], plate[1], plate[3] + (bowl[3] - bowl[2])])
+    rest = np.array([plate[0] + T1_PLACE_DX, plate[1] + T1_PLACE_DY, plate[3] + (bowl[3] - bowl[2])])
     # Vertical hand: the READY hand is tilted ~40 deg, which drops the palm's edge to TCP height and
     # into the rim; vertical, the palm is 3.2 cm and the D405 mount 2.3 cm above the TCP.
     yield from pinch_rim_plan(o, "left", "bowl", rest, depth=0.012, R=vertical(o, "left", [1.0, 0.0, 0.0]))
     yield from o.home("left")
+
+
+# Experiment switch (default 0.003 m = the TA oracle): how far below the bowl's top the TCP is when the T2 rim is pinched.
+T2_GRASP_DEPTH = float(os.environ.get("ORACLE_T2_GRASP_DEPTH", 0.003))
+# Experiment switch H9 (default "ready" = the TA oracle): hand orientation of the T2 rim pinch. "vertical" = the vertical
+# hand of T1 / T8 / T9 (fingers closing along robot x), to be combined with a deeper ORACLE_T2_GRASP_DEPTH.
+T2_HAND = os.environ.get("ORACLE_T2_HAND", "ready")
 
 
 def plan_T2(o):
@@ -282,7 +367,8 @@ def plan_T2(o):
     bowl = o.env.object_center("bowl")
     rim = size_of(o, "bowl")[0] / 2 - 0.006
     rest = np.array([plate[0], plate[1], plate[3] + (bowl[3] - bowl[2])])
-    yield from pinch_rim_plan(o, "left", "bowl", rest, rim=rim, depth=0.003)
+    R = None if T2_HAND == "ready" else vertical(o, "left", [1.0, 0.0, 0.0])
+    yield from pinch_rim_plan(o, "left", "bowl", rest, rim=rim, depth=T2_GRASP_DEPTH, R=R)
     yield from o.home("left")
 
 
@@ -321,15 +407,21 @@ def plan_T3(o):
     basket = o.env.object_center("basket")
     R = vertical_mount_clear(o, side, np.r_[narrow[:2], 0.0], o.env.object_center(obj), basket,
                              size_of(o, "basket")[:2].max() / 2 + 0.01)
-    yield from grasp_top(o, side, obj, R, depth=0.03, lift_to=basket[3] + size_of(o, obj)[2] + 0.06)
+    yield from grasp_top(o, side, obj, R, depth=T3_GRASP_DEPTH, lift_to=basket[3] + size_of(o, obj)[2] + 0.06)
     yield from basket_drop(o, side, obj, basket, R)
     yield from o.home(side)
 
 
+# Experiment switch (default "x" = the TA oracle): direction along which the fingers close on the two T10 cans,
+# in the robot frame. "y" turns the top-down grasp by 90 deg so the fingers close left-right.
+T10_GRASP_AXIS = os.environ.get("ORACLE_T10_GRASP_AXIS", "x")
+
+
 def plan_T10(o):
+    close = {"x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0]}[T10_GRASP_AXIS]
     for side, obj, dy in [("left", "alphabet_soup", 0.035), ("right", "tomato_sauce", -0.035)]:
         basket = o.env.object_center("basket")  # re-read: the first can may have moved the basket
-        R = vertical(o, side, [1.0, 0.0, 0.0])
+        R = vertical(o, side, close)
         yield from grasp_top(o, side, obj, R, depth=0.03, lift_to=basket[3] + size_of(o, obj)[2] + 0.06, stage_prefix=f"{obj}:")
         yield from basket_drop(o, side, obj, basket, R, dy=dy, stage_prefix=f"{obj}:")
         yield from vertical_retreat(o, side, R, stage=f"{obj}:retreat")
@@ -379,9 +471,9 @@ BAR_GAMMA = float(os.environ.get("ORACLE_BAR_GAMMA", 40))
 BAR_XSHIFT = float(os.environ.get("ORACLE_BAR_XSHIFT", -0.008))
 
 
-def pull_drawer(o, side, drawer_body, pull=0.14, side_shift=-0.01, beta=None, gamma=None, stage_prefix=""):
+def pull_drawer(o, side, drawer_body, pull=0.14, side_shift=-0.01, beta=None, gamma=None, stage_prefix="", dz=0.0):
     """Grasp the horizontal drawer handle bar and pull straight back (-x)."""
-    h = o.env.handle_point(drawer_body) + np.array([BAR_XSHIFT, side_shift if side == "left" else -side_shift, 0.0])
+    h = o.env.handle_point(drawer_body) + np.array([BAR_XSHIFT, side_shift if side == "left" else -side_shift, dz])
     a, R = bar_grasp_frame(o, side, np.radians(BAR_BETA if beta is None else beta), np.radians(BAR_GAMMA if gamma is None else gamma))
     g = h
     yield from o.move(side, g - 0.10 * a + 0.02 * UP, R, stage=stage_prefix + "approach")
@@ -395,20 +487,41 @@ def pull_drawer(o, side, drawer_body, pull=0.14, side_shift=-0.01, beta=None, ga
     yield from o.move(side, p + 0.06 * UP - 0.06 * np.r_[a[:2], 0.0], R, speed=0.08, stage=stage_prefix + "release_back")
 
 
+# Team experiment (branch team-exp): how far the hand pulls the T4 drawer handle, in metres.
+# Default 0.14 = the TA oracle (pull_drawer's own default), so without the variable nothing changes.
+T4_PULL = float(os.environ.get("ORACLE_T4_PULL", 0.14))
+
+
 def plan_T4(o):
-    yield from pull_drawer(o, "left", "Drawer001")
+    yield from pull_drawer(o, "left", "Drawer001", pull=T4_PULL)
     yield from o.home("left")
 
 
 T7_CLEAR = np.array([0.30, 0.45, 1.10])  # left TCP pose clear of the fully opened drawer (READY is inside it)
+# Team experiment (branch team-exp): offset of the commanded T7 handle grasp point from the TA oracle's, in metres
+# (robot frame: +y = left, +z = up). Defaults 0.0 = the TA oracle (side_shift -0.01, no height offset).
+T7_GRASP_DY = float(os.environ.get("ORACLE_T7_GRASP_DY", 0.0))
+T7_GRASP_DZ = float(os.environ.get("ORACLE_T7_GRASP_DZ", 0.0))
+# Commanded pull of the T7 drawer handle (m). The TA oracle commands 0.225 and its blocked grasp ends with the
+# drawer 0.200 m open; a grasp that follows the hand fully needs a shorter command to end at the same opening.
+T7_PULL = float(os.environ.get("ORACLE_T7_PULL", 0.225))
+# With a shifted handle grasp the differential IK continues in another elbow posture and the bowl phase fails.
+# ORACLE_T7_POST_DRAWER_RESET=1 moves the left arm, after the hand has left the handle and risen, to the posture
+# the TA oracle has at that point (its joint targets when "drawer:up" ends; identical for every seed). Default off.
+T7_POST_DRAWER_RESET = os.environ.get("ORACLE_T7_POST_DRAWER_RESET", "0") == "1"
+T7_POST_DRAWER_Q = np.array([0.39082515239715576, 0.3711129426956177, 0.9300037622451782, -2.504883289337158,
+                             -0.9271363615989685, -1.5106714963912964, -0.5763194561004639])
 
 
 def plan_T7(o):
     side = "left"
     # open the top drawer fully (a 14 cm bowl only fits in the part in front of the cabinet top)
-    yield from pull_drawer(o, side, "Drawer001", pull=0.225, beta=40, gamma=60, stage_prefix="drawer:")
+    yield from pull_drawer(o, side, "Drawer001", pull=T7_PULL, side_shift=-0.01 + T7_GRASP_DY, beta=40, gamma=60,
+                           stage_prefix="drawer:", dz=T7_GRASP_DZ)
     p = o.desired[side][0]
     yield from o.move(side, np.r_[p[:2], 1.15], stage="drawer:up")
+    if T7_POST_DRAWER_RESET:
+        yield from o.joint_move(side, T7_POST_DRAWER_Q, stage="drawer:reset")
     # pinch the near (-x) rim, fingers tilted 30 deg forward (offline search: >= 0.3 rad joint margin)
     _, R = tilt_frame(o, side, 30, -15, 0)
     rim = size_of(o, "bowl")[0] / 2 - 0.006
@@ -428,6 +541,13 @@ def plan_T7(o):
     rest = np.array([x, inside[1], inside[2] + (bowl[3] - bowl[2])])
     yield from place_held(o, side, "bowl", rest, R, clearance=0.13, place_dz=0.015, stage_prefix="bowl:")
     yield from o.move(side, T7_CLEAR, stage="retreat")
+
+
+# Experiment switches H11 (defaults = the TA oracle): how far past the closed position the last drawer push is commanded
+# (m), and an optional straight step back from the handle (m, horizontal, before the hand goes up) after that push.
+T9_PUSH_EXTRA = float(os.environ.get("ORACLE_T9_PUSH_EXTRA", 0.012))
+T9_BACK_FIRST = float(os.environ.get("ORACLE_T9_BACK_FIRST", 0.0))
+T9_PUSH_SETTLE = float(os.environ.get("ORACLE_T9_PUSH_SETTLE", 1.5))  # seconds the closing push is held at its deepest target
 
 
 def plan_T9(o):
@@ -467,7 +587,9 @@ def plan_T9(o):
     yield from o.move(side, tip2(bar - 0.03) + 0.04 * UP, R2, stage="drawer:regrip_pose")
     yield from o.move(side, tip2(bar - 0.03), R2, speed=0.06, stage="drawer:prepush")
     closed_bar = bar + o.env.drawer_travel("Drawer003")
-    yield from o.move(side, tip2(closed_bar + 0.012), R2, speed=0.05, settle=1.5, stage="drawer:push")
+    yield from o.move(side, tip2(closed_bar + T9_PUSH_EXTRA), R2, speed=0.05, settle=T9_PUSH_SETTLE, stage="drawer:push")
+    if T9_BACK_FIRST > 0:
+        yield from o.move(side, tip2(closed_bar - T9_BACK_FIRST), R2, speed=0.05, stage="drawer:back")
     yield from o.move(side, tip2(closed_bar - 0.07) + 0.06 * UP, R2, speed=0.08, stage="drawer:back")
     yield from o.move(side, tip2(closed_bar - 0.07) + 0.16 * UP, R2, speed=0.08, stage="drawer:back")
     # leave the cabinet front before turning the wrist back to READY (turning there drags the drawer)
@@ -494,6 +616,24 @@ def door_angle(o, joint="microjoint"):
             if joint in name:
                 return float(v)
     raise KeyError(joint)
+
+
+# Experiment switches H10 (defaults = the TA oracle): door pull angle (deg) before the release, distance of the closed
+# fingers from the door mid-plane when they are lowered behind the door (m). PROBE_* (default 0) only for tolerance tests:
+# they put the insertion point off by that much (along the door normal / in height) and are never used for demonstrations.
+T5_PULL_DEG = float(os.environ.get("ORACLE_T5_PULL_DEG", 9))
+T5_INSERT_OFF = float(os.environ.get("ORACLE_T5_INSERT_OFF", 0.026))
+T5_PROBE_DOFF = float(os.environ.get("ORACLE_T5_PROBE_DOFF", 0.0))
+T5_PROBE_DZ = float(os.environ.get("ORACLE_T5_PROBE_DZ", 0.0))
+# H10b (default "post" = the TA oracle): how the door is pushed open after the pull. "finger" = the hand stays open, its
+# closing axis along the door normal, and only ONE finger (1.6 cm) goes into the gap behind the door instead of the closed
+# fingers (3.2 cm): about 1 cm of room on each side instead of a few mm. FINGER_INS / FINGER_PUSH: distance of the hand
+# centre from the door mid-plane (negative = in front of the door) when the finger is lowered / when it starts to push;
+# FINGER_TARGET_DEG: door angle at which the push ends (the open hand must not close on the door as it turns).
+T5_PUSH_MODE = os.environ.get("ORACLE_T5_PUSH_MODE", "post")
+T5_FINGER_INS = float(os.environ.get("ORACLE_T5_FINGER_INS", -0.0305))
+T5_FINGER_PUSH = float(os.environ.get("ORACLE_T5_FINGER_PUSH", -0.045))
+T5_FINGER_TARGET_DEG = float(os.environ.get("ORACLE_T5_FINGER_TARGET_DEG", 70))
 
 
 def plan_T5(o):
@@ -528,7 +668,7 @@ def plan_T5(o):
     yield from o.grip(side, True, 1.0, stage="grasp")
     # pull along the door arc (opening = rotation by -angle about +z); only ~10 deg, further on
     # right_arm_1 (shoulder) reaches its joint limit
-    Rz = rot_about(UP, -np.radians(9))
+    Rz = rot_about(UP, -np.radians(T5_PULL_DEG))
     yield from o.move(side, hinge + Rz @ (g - hinge), Rz @ R, speed=0.06, wspeed=0.5, settle=0.0, stage="open")
     yield from o.wait(0.6)  # hold until the door stops swinging
     # the hand lags the arc goal (the door resists); command where it is so that it does not keep
@@ -541,17 +681,34 @@ def plan_T5(o):
     yield from o.move(side, o.desired[side][0] - 0.08 * back + 0.01 * UP, stage="release_back")
     p = o.desired[side][0]
     yield from o.move(side, np.r_[p[:2], z + 0.12], stage="push_lift")
-    yield from o.grip(side, True, 0.6, stage="push_close")
-    Rv = vertical(o, side, [0.0, 1.0, 0.0])
-    yield from o.move(side, o.desired[side][0], Rv, wspeed=0.6, stage="push_turn")
-    start = door_angle(o)
-    yield from o.move(side, post(start, 0.026) + 0.12 * UP, Rv, stage="push_approach")
-    yield from o.move(side, post(start, 0.026), Rv, speed=0.06, tol=0.006, stage="push_insert")
-    target = np.radians(80)  # success needs 54 deg (0.6 of the 90 deg range); the door lags the post
-    steps = 6
-    for k in range(1, steps + 1):
-        ang = start + (target - start) * k / steps
-        yield from o.move(side, post(ang, 0.016), Rv, speed=0.08, settle=0.0, stage="push")
+    if T5_PUSH_MODE == "finger":
+        start = door_angle(o)
+        nrm = rot_about(UP, -start)[:2, :2] @ n  # door normal (inner side) at the present door angle, as in post()
+        Rv = vertical(o, side, np.r_[nrm, 0.0])
+        yield from o.move(side, o.desired[side][0], Rv, wspeed=0.6, stage="push_turn")
+        ins = post(start, T5_FINGER_INS + T5_PROBE_DOFF) + T5_PROBE_DZ * UP
+        yield from o.move(side, ins + 0.12 * UP, Rv, stage="push_approach")
+        yield from o.move(side, ins, Rv, speed=0.06, tol=0.006, stage="push_insert")
+        target = np.radians(T5_FINGER_TARGET_DEG)
+        steps = 6
+        for k in range(0, steps + 1):
+            ang = start + (target - start) * k / steps
+            phi = ang - start  # the hand keeps its yaw, so the finger's face turns against the door by phi
+            off = T5_FINGER_PUSH * np.cos(phi) + 0.016 * np.sin(phi)
+            yield from o.move(side, post(ang, off) + T5_PROBE_DZ * UP, Rv, speed=0.08, settle=0.0, stage="push")
+    else:
+        yield from o.grip(side, True, 0.6, stage="push_close")
+        Rv = vertical(o, side, [0.0, 1.0, 0.0])
+        yield from o.move(side, o.desired[side][0], Rv, wspeed=0.6, stage="push_turn")
+        start = door_angle(o)
+        ins = post(start, T5_INSERT_OFF + T5_PROBE_DOFF) + T5_PROBE_DZ * UP
+        yield from o.move(side, ins + 0.12 * UP, Rv, stage="push_approach")
+        yield from o.move(side, ins, Rv, speed=0.06, tol=0.006, stage="push_insert")
+        target = np.radians(80)  # success needs 54 deg (0.6 of the 90 deg range); the door lags the post
+        steps = 6
+        for k in range(1, steps + 1):
+            ang = start + (target - start) * k / steps
+            yield from o.move(side, post(ang, 0.016) + T5_PROBE_DZ * UP, Rv, speed=0.08, settle=0.0, stage="push")
     yield from o.wait(0.3)
     yield from o.move(side, o.desired[side][0] + 0.10 * UP, Rv, stage="push_up")
     yield from o.home(side)
