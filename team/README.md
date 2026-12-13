@@ -1,7 +1,7 @@
 # RB-Y1 SmolVLA 성공률 향상 연구 — 재현 안내
 
 > 최종 모델은 F12 입니다. 수치는 공개 seed 100000~100049, task 당 50회입니다.
-> 팀원: 김민표, 정우진, 그리고 이 저장소의 소유자(brownporkcutlet). 역할: `<채울 자리>`
+> 팀원: 김민표, 정우진
 
 기준 코드: [cailab-hy/lightwheel_rby1_transfer](https://github.com/cailab-hy/lightwheel_rby1_transfer) `main` (commit `6e869d5`).
 이 저장소의 `main` 은 그 위에 (1) `vla_lab/scripts/oracle.py` 에 환경변수 스위치를 더했고(기본값은 조교 오라클과 동일),
