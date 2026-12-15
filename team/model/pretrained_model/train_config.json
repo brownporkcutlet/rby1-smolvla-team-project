@@ -1,7 +1,7 @@
 {
     "dataset": {
         "repo_id": "local/RBY1-T1-T10-Oracle",
-        "root": "<DATASET_ROOT>/RBY1-T1-T10-demo800",
+        "root": "<DATASET_ROOT>/RBY1-T1-T10-f18-t3side750",
         "episodes": null,
         "image_transforms": {
             "enable": false,
@@ -179,7 +179,7 @@
         "max_period": 4.0,
         "rtc_config": null
     },
-    "output_dir": "<OUTPUT_DIR>/smolvla_f12",
+    "output_dir": "<OUTPUT_DIR>/smolvla_f18",
     "job_name": "smolvla",
     "resume": false,
     "seed": 1000,

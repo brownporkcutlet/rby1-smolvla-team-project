@@ -1,7 +1,7 @@
 # Evaluation command
 #
-# Final model (F12): SmolVLA fine-tuned from lerobot/smolvla_base on 800 oracle demonstrations
-# (100 each for T1, T2, T3, T7, T9, T10; 50 each for T4, T5, T6, T8; layout seeds 0..249 only),
+# Final model (F18): SmolVLA fine-tuned from lerobot/smolvla_base on 750 demonstrations
+# (100 each for T1, T2, T7, T9, T10; 50 each for T3 (side grasp), T4, T5, T6, T8; layout seeds 0..249 only),
 # 100,000 steps, batch 16, seed 1000, checkpoints/last, --policy.train_expert_only=false, hand-position loss (see team/README.md).
 # Inference settings are the defaults of the lab code: chunk_size 50, n_action_steps 50 (nothing changed at inference time).
 #
@@ -27,5 +27,6 @@
 # The same command for a single task:   ... --tasks "T4"
 # Output: <EVAL_DIR>/<task>/summary.json, episodes.json, one success and one failure video per task, and the table
 # printed by vla_lab/scripts/eval_summary.py. Evaluation environment, seeds, horizons and success_original are unchanged.
-# GPU memory of one evaluation process on our machine (RTX 5000 Ada 16 GB): at most 5,239 MiB (nvidia-smi).
-# Our result with this command (public seeds 100000..100049): 458/500 = 91.6% (first round).
+# GPU memory of one evaluation process on our machine (RTX 5000 Ada 16 GB): at most 5,130 MiB (nvidia-smi).
+# Our result with this command (public seeds 100000..100049): 472/500 = 94.4% (first round).
+# Previous final model F12: 92.9% +- 1.3 over 3 rounds.
